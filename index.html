@@ -6,7 +6,11 @@
 <title>Minimal Emergence: Toy Artificial Chemistry</title>
 <style>
   html,body{margin:0;height:100%;background:#07080c;overflow:hidden;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;color:#d6dbe6}
-  canvas{display:block;position:fixed;inset:0}
+  canvas{display:block;position:fixed;inset:0;touch-action:none;cursor:grab}
+  canvas.drag{cursor:grabbing}
+  #panel{max-height:calc(100vh - 44px);overflow:auto}
+  input[type=number]{width:78px;background:#1e2436;color:#e8ecf5;border:1px solid #3a4360;border-radius:6px;padding:3px 5px;font-size:12px}
+  progress{width:100%;height:8px}
   #panel{position:fixed;top:12px;left:12px;background:rgba(14,17,26,.82);border:1px solid #2a3044;border-radius:10px;padding:10px 12px;font-size:12.5px;line-height:1.45;min-width:230px;backdrop-filter:blur(4px);user-select:none}
   #panel h1{font-size:13px;margin:0 0 6px;font-weight:600;letter-spacing:.3px;color:#fff}
   .row{display:flex;align-items:center;gap:8px;margin:5px 0}
@@ -30,24 +34,28 @@
     <button id="play">Pause</button>
     <button id="hl">Highlight polymers</button>
     <button id="reset">Reset</button>
+    <button id="fit">Fit</button>
   </div>
-  <div class="row"><span>Speed</span><input id="speed" type="range" min="1" max="8" value="2"><span id="speedv">2</span>×</div>
+  <div class="row"><span>Speed</span><input id="speed" type="range" min="0" max="100" value="12"><span id="speedv">2</span>×</div>
+  <div class="row" style="margin-top:0"><label style="color:#9aa4bd"><input id="lim" type="checkbox" checked> keep 60fps (cap steps by time)</label></div>
+  <div class="row"><span>Skip</span><input id="skipn" type="number" min="1" max="10000000" value="10000"><span>steps</span><button id="skip">Skip N steps</button></div>
+  <div id="skipbox" style="display:none"><progress id="skipbar" value="0" max="1"></progress><div class="row"><span id="skiptxt" style="flex:1;color:#9aa4bd"></span><button id="cancel">Cancel</button></div></div>
   <div id="stats">…</div>
   <div id="legend"></div>
-  <div class="hint">Local rules only: attraction/repulsion, energy flow, collision splitting, Clamp-catalysed bonding, base-pair templating. No fitness function, no reproduce().</div>
+  <div class="hint">Local rules only: attraction/repulsion, energy flow, collision splitting, Clamp-catalysed bonding, base-pair templating. No fitness function, no reproduce(). Wheel = zoom, drag = pan, Fit = whole world. Water is ~70% of particles by count.</div>
 </div>
 <button id="toggle">Hide panel</button>
 <script>
 "use strict";
 // ======================= SIMULATION CORE (no DOM) =======================
 const Sim = (() => {
-  const MAXN = 7000;
+  const MAXN = 14000;
   const T_L = 0, T_A = 1, T_B = 2, T_S = 3, T_C = 4, T_M = 5, NT = 6;
   const NAMES = ["Linker", "Base A", "Base B", "Spark", "Clamp", "Medium"];
   const P = {
     R: 18, RMIN: 7, REACT: 10, DAMP: 0.84, FA: 0.04, FR: 1.6, VMAX: 3,
     DIFF: 0.03, DIFF_DRY: 0.006, DECAY: 0.996, GAIN: 0.0012, N0: 5, NCROWD: 14, EMAX: 10,
-    ESPLIT: 2.6, SPARK_E: 6, INJECT: 1.0, CAP: 4200,
+    ESPLIT: 2.6, SPARK_E: 6, INJECT: 1.0, CAP: 8400, M_SPLIT: 0.45, INFLOW: 0.5,
     BIND_P: 0.08, BIND_COST: 0.2, BIND_MIN: 0.4, EBREAK: 6, BREAK_P: 0.02,
     PAIR_P: 0.2, MUT: 0.03, SEP_P: 0.006, LOOSE_P: 0.0008,
     L_BB: 7, L_SD: 6, L_PR: 8, K_BB: 0.25, K_SD: 0.25, K_PR: 0.12, STRETCH: 2.6
@@ -112,16 +120,23 @@ const Sim = (() => {
     hi = 0; count = 0; freeTop = 0; eCut = 0; stepNo = 0; stats.copies = 0; stats.mutations = 0;
     for (let i = MAXN - 1; i >= 0; i--) { alive[i] = 0; freeStack[freeTop++] = i; }
     resize(w, h);
-    const cx = W / 2, cy = H / 2, R0 = Math.min(110, Math.min(W, H) * 0.2);
-    const N = 450;
+    const cx = W / 2, cy = H / 2, R0 = Math.min(150, Math.min(W, H) * 0.2);
+    const N = 900;
     for (let n = 0; n < N; n++) {
-      const r = Math.random();
-      const type = r < 0.24 ? T_L : r < 0.36 ? T_A : r < 0.48 ? T_B : r < 0.54 ? T_S : r < 0.63 ? T_C : T_M;
+      const type = pick(RATIO);
       const a = Math.random() * 6.2832, rr = R0 * Math.sqrt(Math.random());
       spawn(type, cx + Math.cos(a) * rr, cy + Math.sin(a) * rr, type === T_S ? P.SPARK_E : 0.8 + Math.random());
     }
   }
   const isBase = (tt) => tt === T_A || tt === T_B;
+  // target composition by count (loosely cell-like): water dominates
+  const RATIO = [0.12, 0.04, 0.04, 0.04, 0.06, 0.70];     // L, A, B, Spark, Clamp, Medium (seed)
+  const NUTR = [0.12, 0.04, 0.04, 0, 0.06, 0.70];          // inflow of non-energy matter
+  function pick(tab) {
+    let r = Math.random(), tot = 0; for (let k = 0; k < NT; k++) tot += tab[k];
+    r *= tot; for (let k = 0; k < NT; k++) { if (r < tab[k]) return k; r -= tab[k]; }
+    return T_M;
+  }
 
   function buildGrid() {
     cellStart.fill(0);
@@ -278,10 +293,10 @@ const Sim = (() => {
       if (fade[i] >= 1 || (t[i] === T_S && e[i] < 1.5)) { kill(i); continue; }
       if (split[i]) {
         split[i] = 0;
-        if (e[i] <= P.ESPLIT || t[i] === T_S || (t[i] === T_M && Math.random() < 0.7) || count >= P.CAP * 1.15) continue;
+        if (e[i] <= P.ESPLIT || t[i] === T_S || (t[i] === T_M && Math.random() > P.M_SPLIT) || count >= P.CAP * 1.15) continue;
         const a = Math.random() * 6.2832, ca = Math.cos(a), sa = Math.sin(a);
         // fragments: mostly same type, sometimes sheds solvent
-        const ft = Math.random() < 0.85 ? t[i] : T_M;
+        const ft = t[i]; // fragments keep the parent type
         const k = spawn(ft, x[i] + ca * 3, y[i] + sa * 3, e[i] * 0.45);
         if (k < 0) continue;
         e[i] *= 0.45; // ~10% lost as heat
@@ -296,6 +311,16 @@ const Sim = (() => {
         if (!alive[r]) continue;
         const a = Math.random() * 6.2832;
         spawn(T_S, Math.min(W - 2, Math.max(2, x[r] + Math.cos(a) * 9)), Math.min(H - 2, Math.max(2, y[r] + Math.sin(a) * 9)), P.SPARK_E);
+        break;
+      }
+    }
+    // trickle of nutrients (water, linkers, bases, clamps) in the same proportions as the seed
+    if (count < P.CAP && Math.random() < P.INFLOW) {
+      for (let tries = 0; tries < 6; tries++) {
+        const r = (Math.random() * hi) | 0;
+        if (!alive[r]) continue;
+        const a = Math.random() * 6.2832, d = 8 + Math.random() * 14;
+        spawn(pick(NUTR), Math.min(W - 2, Math.max(2, x[r] + Math.cos(a) * d)), Math.min(H - 2, Math.max(2, y[r] + Math.sin(a) * d)), 0.8);
         break;
       }
     }
@@ -335,7 +360,7 @@ const Sim = (() => {
 
   return { MAXN, NT, NAMES, P, x, y, e, t, alive, fade, bA, bB, sd, pr, inChain,
     get hi() { return hi; }, get count() { return count; },
-    reset, resize, step, computeStats, stats, T_L, T_A, T_B, T_S, T_C, T_M };
+    reset, resize, step, computeStats, stats, get W() { return W; }, get H() { return H; }, T_L, T_A, T_B, T_S, T_C, T_M };
 })();
 if (typeof globalThis !== "undefined") globalThis.Sim = Sim;
 
@@ -345,27 +370,98 @@ if (typeof document !== "undefined") (() => {
   const COLORS = ["#e9edf5", "#ff4d6d", "#38c8ff", "#ffd23f", "#6dff6d", "#4a6fa8"];
   const SIZE = [3.0, 3.4, 3.4, 2.6, 3.6, 1.3];
   const SHAPE = ["circle", "triUp", "triDown", "diamond", "square", "dot"];
-  let running = true, speed = 2, highlight = false, frame = 0;
+  const WORLD_W = 3000, WORLD_H = 2000, MAX_STEPS = 500, FRAME_BUDGET = 12;
+  let running = true, steps = 2, highlight = false, frame = 0, limit = true, actual = 0;
   let fps = 60, last = performance.now();
+  let zoom = 1, ox = 0, oy = 0;       // screen = world * zoom + offset
+  let skipping = false, skipDone = 0, skipTotal = 0, skipTimer = 0;
 
-  function fit() { cv.width = innerWidth; cv.height = innerHeight; Sim.resize(cv.width, cv.height); }
+  function fitView() {
+    zoom = Math.min(cv.width / WORLD_W, cv.height / WORLD_H) * 0.94;
+    ox = (cv.width - WORLD_W * zoom) / 2; oy = (cv.height - WORLD_H * zoom) / 2;
+  }
+  function centerView() { zoom = 1; ox = cv.width / 2 - WORLD_W / 2; oy = cv.height / 2 - WORLD_H / 2; }
+  function fit() { cv.width = innerWidth; cv.height = innerHeight; if (!skipping) draw(); }
   cv.width = innerWidth; cv.height = innerHeight;
-  Sim.reset(cv.width, cv.height);
+  Sim.reset(WORLD_W, WORLD_H);
+  centerView();
   addEventListener("resize", fit);
 
   const $ = (id) => document.getElementById(id);
+  const stepsFor = (v) => Math.max(1, Math.min(MAX_STEPS, Math.round(Math.pow(MAX_STEPS, v / 100))));
   $("play").onclick = () => { running = !running; $("play").textContent = running ? "Pause" : "Play"; };
   $("hl").onclick = () => { highlight = !highlight; $("hl").classList.toggle("on", highlight); };
-  $("reset").onclick = () => Sim.reset(cv.width, cv.height);
-  $("speed").oninput = (ev) => { speed = +ev.target.value; $("speedv").textContent = speed; };
+  $("reset").onclick = () => { cancelSkip(); Sim.reset(WORLD_W, WORLD_H); centerView(); draw(); };
+  $("fit").onclick = () => { fitView(); if (!skipping) draw(); };
+  $("lim").onchange = (ev) => { limit = ev.target.checked; };
+  $("speed").oninput = (ev) => { steps = stepsFor(+ev.target.value); $("speedv").textContent = steps; };
   $("toggle").onclick = () => { const p = $("panel"); const h = p.style.display === "none"; p.style.display = h ? "" : "none"; $("toggle").textContent = h ? "Hide panel" : "Show panel"; };
   const DESC = ["chain-former · carbon", "letter A · RNA base", "letter B · RNA base", "energy carrier · ATP", "catalyst · enzyme", "solvent · water"];
   $("legend").innerHTML = Sim.NAMES.map((n, i) =>
     `<div class="lg"><span class="sw" style="background:${COLORS[i]};${i === 0 ? "border-radius:50%" : i === 3 ? "transform:rotate(45deg) scale(.75)" : i === 5 ? "border-radius:50%;opacity:.6;transform:scale(.5)" : (i === 1 || i === 2) ? "clip-path:polygon(50% " + (i === 1 ? "0,100% 100%,0 100%" : "100%,100% 0,0 0") + ")" : ""}"></span><b style="color:${COLORS[i]}">${n}</b><span style="color:#7d879e">${DESC[i]}</span></div>`).join("") +
     `<div class="lg"><span class="sw" style="height:2px;background:#9fb4ff"></span><span style="color:#7d879e">backbone bond · <span style="color:#ff9de0">pink</span> = base pair</span></div>`;
 
-  const { x, y, t, alive, fade, bA, bB, sd, pr, inChain } = Sim;
+  // ---------- fast-forward (no rendering, chunked so the tab stays responsive) ----------
+  function skipText() { $("skiptxt").textContent = `Skipping ${skipDone.toLocaleString()} / ${skipTotal.toLocaleString()} (${(100 * skipDone / skipTotal).toFixed(0)}%)`; $("skipbar").value = skipDone / skipTotal; }
+  function skipTick() {
+    skipTimer = 0;
+    if (!skipping) return;
+    const t0 = performance.now();
+    while (skipDone < skipTotal && performance.now() - t0 < 25) {
+      for (let k = 0; k < 5 && skipDone < skipTotal; k++) { Sim.step(); skipDone++; }
+    }
+    skipText();
+    if (skipDone >= skipTotal) endSkip("Done: skipped " + skipTotal.toLocaleString() + " steps");
+    else skipTimer = setTimeout(skipTick, 0);
+  }
+  function endSkip(msg) {
+    skipping = false; if (skipTimer) { clearTimeout(skipTimer); skipTimer = 0; }
+    $("skiptxt").textContent = msg; $("skipbar").value = 1;
+    $("skip").disabled = false;
+    updateStats(); draw();               // draw only the final state
+  }
+  function cancelSkip() { if (skipping) endSkip("Cancelled at " + skipDone.toLocaleString() + " / " + skipTotal.toLocaleString()); }
+  $("skip").onclick = () => {
+    if (skipping) return;
+    const n = Math.max(1, Math.min(10000000, Math.floor(+$("skipn").value) || 0));
+    if (!n) return;
+    skipping = true; skipDone = 0; skipTotal = n; $("skip").disabled = true;
+    $("skipbox").style.display = ""; skipText();
+    skipTimer = setTimeout(skipTick, 0);
+  };
+  $("cancel").onclick = cancelSkip;
 
+  // ---------- pan / zoom (pointer events on the canvas only; the panel is a separate element) ----------
+  const ptrs = new Map(); let pinch0 = 0;
+  function zoomAt(px, py, nz) {
+    nz = Math.max(0.1, Math.min(8, nz));
+    const wx = (px - ox) / zoom, wy = (py - oy) / zoom;
+    zoom = nz; ox = px - wx * zoom; oy = py - wy * zoom;
+  }
+  cv.addEventListener("wheel", (ev) => { ev.preventDefault(); zoomAt(ev.clientX, ev.clientY, zoom * Math.exp(-ev.deltaY * 0.0015)); if (!running && !skipping) draw(); }, { passive: false });
+  cv.addEventListener("pointerdown", (ev) => {
+    ptrs.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
+    try { cv.setPointerCapture(ev.pointerId); } catch (_) {}
+    cv.classList.add("drag");
+    if (ptrs.size === 2) { const [a, b] = [...ptrs.values()]; pinch0 = Math.hypot(a.x - b.x, a.y - b.y); }
+  });
+  cv.addEventListener("pointermove", (ev) => {
+    const p = ptrs.get(ev.pointerId); if (!p) return;
+    if (ptrs.size === 1) { ox += ev.clientX - p.x; oy += ev.clientY - p.y; p.x = ev.clientX; p.y = ev.clientY; }
+    else if (ptrs.size === 2) {
+      p.x = ev.clientX; p.y = ev.clientY;
+      const [a, b] = [...ptrs.values()], d = Math.hypot(a.x - b.x, a.y - b.y);
+      if (pinch0 > 0 && d > 0) zoomAt((a.x + b.x) / 2, (a.y + b.y) / 2, zoom * d / pinch0);
+      pinch0 = d;
+    }
+    if (!running && !skipping) draw();
+  });
+  const up = (ev) => { ptrs.delete(ev.pointerId); pinch0 = 0; if (!ptrs.size) cv.classList.remove("drag"); };
+  cv.addEventListener("pointerup", up); cv.addEventListener("pointercancel", up);
+
+  // ---------- drawing ----------
+  const { x, y, t, alive, fade, bA, bB, sd, pr, inChain } = Sim;
+  let vx0 = 0, vx1 = 0, vy0 = 0, vy1 = 0;
   function addShape(i, s) {
     const px = x[i], py = y[i];
     switch (SHAPE[t[i]]) {
@@ -373,48 +469,57 @@ if (typeof document !== "undefined") (() => {
       case "triUp": ctx.moveTo(px, py - s * 1.2); ctx.lineTo(px + s, py + s * 0.8); ctx.lineTo(px - s, py + s * 0.8); ctx.closePath(); break;
       case "triDown": ctx.moveTo(px, py + s * 1.2); ctx.lineTo(px + s, py - s * 0.8); ctx.lineTo(px - s, py - s * 0.8); ctx.closePath(); break;
       case "diamond": ctx.moveTo(px, py - s * 1.3); ctx.lineTo(px + s, py); ctx.lineTo(px, py + s * 1.3); ctx.lineTo(px - s, py); ctx.closePath(); break;
-      case "square": ctx.rect(px - s, py - s, s * 2, s * 2); break;
       default: ctx.rect(px - s, py - s, s * 2, s * 2);
     }
   }
+  function vis(i) { return x[i] > vx0 && x[i] < vx1 && y[i] > vy0 && y[i] < vy1; }
+  function visB(i, j) { return vis(i) || vis(j); }
 
   function draw() {
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.fillStyle = "#07080c"; ctx.fillRect(0, 0, cv.width, cv.height);
+    ctx.setTransform(zoom, 0, 0, zoom, ox, oy);
+    const m = 12;
+    vx0 = -ox / zoom - m; vx1 = (cv.width - ox) / zoom + m; vy0 = -oy / zoom - m; vy1 = (cv.height - oy) / zoom + m;
+    const px1 = 1 / zoom;
+    // faint world border
+    ctx.lineWidth = Math.max(1.5 * px1, 1); ctx.strokeStyle = "rgba(120,140,200,0.28)";
+    ctx.strokeRect(0, 0, Sim.W, Sim.H);
     const hi = Sim.hi;
     // bonds
-    ctx.lineWidth = highlight ? 2.2 : 1;
+    ctx.lineWidth = (highlight ? 2.2 : 1) * px1;
     ctx.strokeStyle = highlight ? "#ffffff" : "rgba(159,180,255,0.55)";
     ctx.beginPath();
     for (let i = 0; i < hi; i++) {
       if (!alive[i]) continue;
-      let j = bA[i]; if (j > i) { ctx.moveTo(x[i], y[i]); ctx.lineTo(x[j], y[j]); }
-      j = bB[i]; if (j > i) { ctx.moveTo(x[i], y[i]); ctx.lineTo(x[j], y[j]); }
+      let j = bA[i]; if (j > i && visB(i, j)) { ctx.moveTo(x[i], y[i]); ctx.lineTo(x[j], y[j]); }
+      j = bB[i]; if (j > i && visB(i, j)) { ctx.moveTo(x[i], y[i]); ctx.lineTo(x[j], y[j]); }
     }
     ctx.stroke();
-    ctx.lineWidth = highlight ? 1.5 : 1;
+    ctx.lineWidth = (highlight ? 1.5 : 1) * px1;
     ctx.strokeStyle = highlight ? "rgba(255,255,255,0.8)" : "rgba(200,200,220,0.4)";
     ctx.beginPath();
-    for (let i = 0; i < hi; i++) { const j = sd[i]; if (alive[i] && j > i) { ctx.moveTo(x[i], y[i]); ctx.lineTo(x[j], y[j]); } }
+    for (let i = 0; i < hi; i++) { const j = sd[i]; if (alive[i] && j > i && visB(i, j)) { ctx.moveTo(x[i], y[i]); ctx.lineTo(x[j], y[j]); } }
     ctx.stroke();
     ctx.strokeStyle = highlight ? "rgba(255,157,224,0.95)" : "rgba(255,157,224,0.55)";
     ctx.beginPath();
-    for (let i = 0; i < hi; i++) { const j = pr[i]; if (alive[i] && j > i) { ctx.moveTo(x[i], y[i]); ctx.lineTo(x[j], y[j]); } }
+    for (let i = 0; i < hi; i++) { const j = pr[i]; if (alive[i] && j > i && visB(i, j)) { ctx.moveTo(x[i], y[i]); ctx.lineTo(x[j], y[j]); } }
     ctx.stroke();
     // polymer halos
     if (highlight) {
       ctx.fillStyle = "rgba(120,170,255,0.28)";
       ctx.beginPath();
-      for (let i = 0; i < hi; i++) if (alive[i] && inChain[i]) { ctx.moveTo(x[i] + 7, y[i]); ctx.arc(x[i], y[i], 7, 0, 6.2832); }
+      for (let i = 0; i < hi; i++) if (alive[i] && inChain[i] && vis(i)) { ctx.moveTo(x[i] + 7, y[i]); ctx.arc(x[i], y[i], 7, 0, 6.2832); }
       ctx.fill();
     }
-    // particles, batched per type
+    // particles, batched per type (min on-screen size so they stay visible when zoomed out)
     for (let ty = 0; ty < Sim.NT; ty++) {
       ctx.fillStyle = COLORS[ty];
       ctx.globalAlpha = ty === 5 ? 0.45 : 1;
       ctx.beginPath();
-      const base = SIZE[ty];
+      const base = Math.max(SIZE[ty], (ty === 5 ? 0.7 : 1.1) * px1);
       for (let i = 0; i < hi; i++) {
-        if (!alive[i] || t[i] !== ty) continue;
+        if (!alive[i] || t[i] !== ty || !vis(i)) continue;
         let s = base * (1 - fade[i] * 0.8);
         if (highlight && inChain[i]) s *= 1.6;
         addShape(i, s);
@@ -422,26 +527,38 @@ if (typeof document !== "undefined") (() => {
       ctx.fill();
     }
     ctx.globalAlpha = 1;
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
   }
 
   const statsEl = $("stats");
+  function updateStats() {
+    const st = Sim.computeStats(), pt = st.perType, n = Math.max(1, st.count);
+    const pc = (k) => `${pt[k]} (${(100 * pt[k] / n).toFixed(0)}%)`;
+    statsEl.textContent =
+      `FPS ${fps.toFixed(0).padStart(3)}   step ${st.step}   zoom ${zoom.toFixed(2)}×\n` +
+      `Steps/frame ${actual}${actual < steps ? " (limited, want " + steps + ")" : ""}\n` +
+      `Particles ${st.count}\n` +
+      ` Linker ${pc(0)}  A ${pc(1)}  B ${pc(2)}\n` +
+      ` Spark ${pc(3)}  Clamp ${pc(4)}\n Medium ${pc(5)}\n` +
+      `Polymers (≥3) ${st.polymers}   longest ${st.longest}\n` +
+      `Bonds ${st.bonds}  copies ${st.copies}  mutations ${st.mutations}`;
+  }
   function loop(now) {
-    const dt = now - last; last = now;
-    fps = fps * 0.92 + (1000 / Math.max(1, dt)) * 0.08;
-    if (running) for (let s = 0; s < speed; s++) Sim.step();
-    if (frame % 10 === 0) {
-      const st = Sim.computeStats(), pt = st.perType;
-      statsEl.textContent =
-        `FPS ${fps.toFixed(0).padStart(3)}   step ${st.step}\n` +
-        `Particles ${st.count}\n` +
-        ` Linker ${pt[0]}  A ${pt[1]}  B ${pt[2]}\n` +
-        ` Spark ${pt[3]}  Clamp ${pt[4]}  Medium ${pt[5]}\n` +
-        `Polymers (≥3) ${st.polymers}   longest ${st.longest}\n` +
-        `Bonds ${st.bonds}  copies ${st.copies}  mutations ${st.mutations}`;
-    }
-    draw();
-    frame++;
     requestAnimationFrame(loop);
+    const dt = now - last; last = now;
+    if (skipping) return;               // fast-forward owns the CPU; the final state is drawn when it ends
+    fps = fps * 0.92 + (1000 / Math.max(1, dt)) * 0.08;
+    actual = 0;
+    if (running) {
+      const t0 = performance.now();
+      while (actual < steps) {
+        Sim.step(); actual++;
+        if (limit && performance.now() - t0 > FRAME_BUDGET) break;
+      }
+    }
+    if (frame % 10 === 0) updateStats();
+    draw();                             // one draw per frame regardless of step count
+    frame++;
   }
   requestAnimationFrame(loop);
 })();
