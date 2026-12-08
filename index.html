@@ -82,6 +82,13 @@ const Sim = (() => {
   const pr = new Int32Array(MAXN);  // base pair bond (weak)
   const cellOf = new Int32Array(MAXN), items = new Int32Array(MAXN);
   const freeStack = new Int32Array(MAXN);
+  // cell-sorted, read-only copies of position/type/id so the pair loop reads contiguous memory
+  const sx = new Float32Array(MAXN), sy = new Float32Array(MAXN), st = new Uint8Array(MAXN), sid = new Int32Array(MAXN);
+  // sorted-order working copies/accumulators (energy, force, neighbour counts): scattered back once per step
+  const se = new Float32Array(MAXN), sfx = new Float32Array(MAXN), sfy = new Float32Array(MAXN), snb = new Int32Array(MAXN), scl = new Int32Array(MAXN);
+  // xorshift32 PRNG (much cheaper than Math.random; V8 inlines this)
+  let rs = (Math.random() * 4294967295) | 1;
+  function rnd() { rs ^= rs << 13; rs ^= rs >>> 17; rs ^= rs << 5; return (rs >>> 0) * 2.3283064365386963e-10; }
   const visited = new Uint8Array(MAXN), inChain = new Uint8Array(MAXN);
   let fadingCount = 0, freeTop = 0, hi = 0, count = 0, eCut = 0, stepNo = 0;
   let W = 800, H = 600, gw = 1, gh = 1, ncell = 1;
@@ -124,8 +131,8 @@ const Sim = (() => {
     const N = 900;
     for (let n = 0; n < N; n++) {
       const type = pick(RATIO);
-      const a = Math.random() * 6.2832, rr = R0 * Math.sqrt(Math.random());
-      spawn(type, cx + Math.cos(a) * rr, cy + Math.sin(a) * rr, type === T_S ? P.SPARK_E : 0.8 + Math.random());
+      const a = rnd() * 6.2832, rr = R0 * Math.sqrt(rnd());
+      spawn(type, cx + Math.cos(a) * rr, cy + Math.sin(a) * rr, type === T_S ? P.SPARK_E : 0.8 + rnd());
     }
   }
   const isBase = (tt) => tt === T_A || tt === T_B;
@@ -133,51 +140,58 @@ const Sim = (() => {
   const RATIO = [0.12, 0.04, 0.04, 0.04, 0.06, 0.70];     // L, A, B, Spark, Clamp, Medium (seed)
   const NUTR = [0.12, 0.04, 0.04, 0, 0.06, 0.70];          // inflow of non-energy matter
   function pick(tab) {
-    let r = Math.random(), tot = 0; for (let k = 0; k < NT; k++) tot += tab[k];
+    let r = rnd(), tot = 0; for (let k = 0; k < NT; k++) tot += tab[k];
     r *= tot; for (let k = 0; k < NT; k++) { if (r < tab[k]) return k; r -= tab[k]; }
     return T_M;
   }
 
   function buildGrid() {
     cellStart.fill(0);
+    const inv = 1 / P.R;
     for (let i = 0; i < hi; i++) {
       if (!alive[i]) continue;
-      let cx = (x[i] / P.R) | 0, cy = (y[i] / P.R) | 0;
+      let cx = (x[i] * inv) | 0, cy = (y[i] * inv) | 0;
       if (cx < 0) cx = 0; else if (cx >= gw) cx = gw - 1;
       if (cy < 0) cy = 0; else if (cy >= gh) cy = gh - 1;
       const c = cy * gw + cx; cellOf[i] = c; cellStart[c + 1]++;
     }
     for (let c = 0; c < ncell; c++) { cellStart[c + 1] += cellStart[c]; cellFill[c] = cellStart[c]; }
-    for (let i = 0; i < hi; i++) if (alive[i]) items[cellFill[cellOf[i]]++] = i;
+    for (let i = 0; i < hi; i++) {
+      if (!alive[i]) continue;
+      const k = cellFill[cellOf[i]]++;
+      sid[k] = i; sx[k] = x[i]; sy[k] = y[i]; st[k] = t[i]; se[k] = e[i]; sfx[k] = 0; sfy[k] = 0; snb[k] = 0; scl[k] = 0;
+    }
   }
 
-  function react(i, j, ti, tj) {
+  function react(i, j, ti, tj, esum) {
+    let r = 0;
     const cat = clP[i] > 0 || clP[j] > 0;
     if (ti === T_L && tj === T_L) {
       if (cat && (bA[i] < 0 || bB[i] < 0) && (bA[j] < 0 || bB[j] < 0) && bA[i] !== j && bB[i] !== j &&
-          e[i] + e[j] > P.BIND_MIN && Math.random() < P.BIND_P) {
+          esum > P.BIND_MIN && rnd() < P.BIND_P) {
         if (bA[i] < 0) bA[i] = j; else bB[i] = j;
         if (bA[j] < 0) bA[j] = i; else bB[j] = i;
-        e[i] -= P.BIND_COST * 0.5; e[j] -= P.BIND_COST * 0.5;
+        r = 1;
         // completing a copy strand: both linkers carry bases paired to a template
         if (sd[i] >= 0 && sd[j] >= 0 && pr[sd[i]] >= 0 && pr[sd[j]] >= 0) stats.copies++;
       }
     } else if (ti === T_L && isBase(tj)) {
-      if (cat && sd[i] < 0 && sd[j] < 0 && e[i] + e[j] > P.BIND_MIN && Math.random() < P.BIND_P) {
-        sd[i] = j; sd[j] = i; e[i] -= P.BIND_COST * 0.5; e[j] -= P.BIND_COST * 0.5;
+      if (cat && sd[i] < 0 && sd[j] < 0 && esum > P.BIND_MIN && rnd() < P.BIND_P) {
+        sd[i] = j; sd[j] = i; r = 1;
       }
     } else if (tj === T_L && isBase(ti)) {
-      if (cat && sd[i] < 0 && sd[j] < 0 && e[i] + e[j] > P.BIND_MIN && Math.random() < P.BIND_P) {
-        sd[i] = j; sd[j] = i; e[i] -= P.BIND_COST * 0.5; e[j] -= P.BIND_COST * 0.5;
+      if (cat && sd[i] < 0 && sd[j] < 0 && esum > P.BIND_MIN && rnd() < P.BIND_P) {
+        sd[i] = j; sd[j] = i; r = 1;
       }
     } else if (isBase(ti) && isBase(tj)) {
       // templating: a base on a chain pairs with a free/unpaired base, complement preferred
       if (pr[i] < 0 && pr[j] < 0 && (sd[i] >= 0 || sd[j] >= 0) && !(sd[i] >= 0 && sd[j] >= 0)) {
         const comp = ti !== tj;
         const p = comp ? P.PAIR_P : P.PAIR_P * P.MUT;
-        if (Math.random() < p) { pr[i] = j; pr[j] = i; if (!comp) stats.mutations++; }
+        if (rnd() < p) { pr[i] = j; pr[j] = i; if (!comp) stats.mutations++; }
       }
     }
+    return r;
   }
 
   function spring(i, j, L0, K) {
@@ -193,59 +207,71 @@ const Sim = (() => {
   function step() {
     stepNo++;
     buildGrid();
-    const R2 = P.R * P.R, RMIN = P.RMIN, SPL = (RMIN * 0.6) * (RMIN * 0.6), REACT2 = P.REACT * P.REACT;
-    const span = P.R - RMIN;
-    for (let i = 0; i < hi; i++) { nb[i] = 0; }
+    const R2 = P.R * P.R, RMIN = P.RMIN, RMIN2 = RMIN * RMIN, SPL = (RMIN * 0.6) * (RMIN * 0.6), REACT2 = P.REACT * P.REACT;
+    const invRMIN = 1 / RMIN, invSpan = 1 / (P.R - RMIN), RSUM = P.R + RMIN;
+    const FA = P.FA, FR = P.FR, DIFF = P.DIFF, DIFF_DRY = P.DIFF_DRY, ESPLIT = P.ESPLIT;
     clN.fill(0);
-    // ---- pair loop over spatial hash ----
-    for (let i = 0; i < hi; i++) {
-      if (!alive[i]) continue;
+    const nA = cellStart[ncell], HC = P.BIND_COST * 0.5;
+    // ---- pair loop: counting-sorted grid, half stencil (each pair visited once), everything in sorted order ----
+    for (let k0 = 0; k0 < nA; k0++) {
+      const i = sid[k0], ti = st[k0], xi = sx[k0], yi = sy[k0];
       const c = cellOf[i], cx = c % gw, cy = (c / gw) | 0;
-      for (let oy = -1; oy <= 1; oy++) {
-        const yy = cy + oy; if (yy < 0 || yy >= gh) continue;
-        for (let ox = -1; ox <= 1; ox++) {
-          const xx = cx + ox; if (xx < 0 || xx >= gw) continue;
-          const cc = yy * gw + xx, end = cellStart[cc + 1];
-          for (let k = cellStart[cc]; k < end; k++) {
-            const j = items[k];
-            if (j <= i || !alive[j]) continue;
-            const dx = x[j] - x[i], dy = y[j] - y[i], d2 = dx * dx + dy * dy;
-            if (d2 >= R2) continue;
-            const d = Math.sqrt(d2) + 1e-6;
-            const ti = t[i], tj = t[j];
-            nb[i]++; nb[j]++;
-            if (tj === T_C) clN[i]++; if (ti === T_C) clN[j]++;
-            // forces: short-range repulsion, mid-range matrix attraction
-            let f;
-            if (d < RMIN) f = P.FR * (d / RMIN - 1);
-            else f = P.FA * MAT[ti * NT + tj] * (1 - Math.abs(2 * d - P.R - RMIN) / span);
-            const fx = f * dx / d, fy = f * dy / d;
-            vx[i] += fx; vy[i] += fy; vx[j] -= fx; vy[j] -= fy;
-            // energy diffusion (mostly through solvent)
-            const w = (ti === T_M || tj === T_M) ? P.DIFF : P.DIFF_DRY;
-            const flow = w * (e[j] - e[i]); e[i] += flow; e[j] -= flow;
-            if (d < RMIN) {
-              // spark releases its energy on contact and becomes spent solvent
-              if (ti === T_S && tj !== T_S) { if (fade[i] < 1) { e[j] += e[i] * 0.95; e[i] = 0; fade[i] = 1; } }
-              else if (tj === T_S && ti !== T_S) { if (fade[j] < 1) { e[i] += e[j] * 0.95; e[j] = 0; fade[j] = 1; } }
-              if (d2 < SPL) { if (e[i] > P.ESPLIT) split[i] = 1; if (e[j] > P.ESPLIT) split[j] = 1; }
-            }
-            if (d2 < REACT2) react(i, j, t[i], t[j]);
+      // range 1: rest of own cell + right cell (contiguous); range 2: the three cells below (contiguous)
+      const e1 = cellStart[(cx + 1 < gw ? c + 1 : c) + 1];
+      let s2 = 0, e2 = 0;
+      if (cy + 1 < gh) { const r = c + gw; s2 = cellStart[cx > 0 ? r - 1 : r]; e2 = cellStart[(cx + 1 < gw ? r + 1 : r) + 1]; }
+      const mrow = ti * NT, iM = ti === T_M, iC = ti === T_C ? 1 : 0, iR = ti < 3;
+      let ei = se[k0], fxi = 0, fyi = 0, nbi = 0, cli = 0;
+      for (let pass = 0; pass < 2; pass++) {
+        const end = pass === 0 ? e1 : e2;
+        for (let k = pass === 0 ? k0 + 1 : s2; k < end; k++) {
+          const dx = sx[k] - xi, dy = sy[k] - yi, d2 = dx * dx + dy * dy;
+          if (d2 >= R2) continue;
+          const tj = st[k];
+          nbi++; snb[k]++;
+          if (tj === T_C) cli++;
+          scl[k] += iC;
+          if (iM && tj === T_M && d2 >= RMIN2) {
+            // water-water beyond contact: only energy diffusion (the cheap path for ~45% of all pairs)
+            const flow = DIFF * (se[k] - ei); ei += flow; se[k] -= flow;
+            continue;
           }
+          const d = Math.sqrt(d2) + 1e-6;
+          // forces: short-range repulsion, mid-range matrix attraction
+          let f;
+          if (d < RMIN) f = FR * (d * invRMIN - 1);
+          else f = FA * MAT[mrow + tj] * (1 - Math.abs(2 * d - RSUM) * invSpan);
+          f /= d;
+          const fx = f * dx, fy = f * dy;
+          fxi += fx; fyi += fy; sfx[k] -= fx; sfy[k] -= fy;
+          // energy diffusion (mostly through solvent)
+          const flow = ((iM || tj === T_M) ? DIFF : DIFF_DRY) * (se[k] - ei); ei += flow; se[k] -= flow;
+          if (d2 < RMIN2) {
+            if (ti === T_S || tj === T_S) {
+              // spark releases its energy on contact and is spent
+              if (ti === T_S && tj !== T_S) { if (fade[i] < 1) { se[k] += ei * 0.95; ei = 0; fade[i] = 1; } }
+              else if (tj === T_S && ti !== T_S) { const j = sid[k]; if (fade[j] < 1) { ei += se[k] * 0.95; se[k] = 0; fade[j] = 1; } }
+            }
+            if (d2 < SPL) { if (ei > ESPLIT) split[i] = 1; if (se[k] > ESPLIT) split[sid[k]] = 1; }
+          }
+          if (iR && tj < 3 && d2 < REACT2) { if (react(i, sid[k], ti, tj, ei + se[k])) { ei -= HC; se[k] -= HC; } }
         }
       }
+      sfx[k0] += fxi; sfy[k0] += fyi; se[k0] = ei; snb[k0] += nbi; scl[k0] += cli;
     }
+    // scatter sorted-order results back to the particle arrays
+    for (let k = 0; k < nA; k++) { const id = sid[k]; vx[id] += sfx[k]; vy[id] += sfy[k]; e[id] = se[k]; nb[id] = snb[k]; clN[id] = scl[k]; }
     // ---- bonds: springs, breaking ----
     let nbonds = 0;
     for (let i = 0; i < hi; i++) {
       if (!alive[i]) continue;
       const hot = e[i] > P.EBREAK;
       let j = bA[i];
-      if (j > i) { nbonds++; if (spring(i, j, P.L_BB, P.K_BB) || ((hot || e[j] > P.EBREAK) && Math.random() < P.BREAK_P)) unBB(i, j); }
+      if (j > i) { nbonds++; if (spring(i, j, P.L_BB, P.K_BB) || ((hot || e[j] > P.EBREAK) && rnd() < P.BREAK_P)) unBB(i, j); }
       j = bB[i];
-      if (j > i) { nbonds++; if (spring(i, j, P.L_BB, P.K_BB) || ((hot || e[j] > P.EBREAK) && Math.random() < P.BREAK_P)) unBB(i, j); }
+      if (j > i) { nbonds++; if (spring(i, j, P.L_BB, P.K_BB) || ((hot || e[j] > P.EBREAK) && rnd() < P.BREAK_P)) unBB(i, j); }
       j = sd[i];
-      if (j > i) { nbonds++; if (spring(i, j, P.L_SD, P.K_SD) || ((hot || e[j] > P.EBREAK) && Math.random() < P.BREAK_P)) unSD(i); }
+      if (j > i) { nbonds++; if (spring(i, j, P.L_SD, P.K_SD) || ((hot || e[j] > P.EBREAK) && rnd() < P.BREAK_P)) unSD(i); }
       j = pr[i];
       if (j > i) {
         nbonds++;
@@ -254,7 +280,7 @@ const Sim = (() => {
           // copy strand separates once its own backbone has formed
           const li = sd[i], lj = sd[j];
           const done = li >= 0 && lj >= 0 && (bA[li] >= 0 || bB[li] >= 0) && (bA[lj] >= 0 || bB[lj] >= 0);
-          brk = Math.random() < (done ? P.SEP_P : P.LOOSE_P) || ((hot || e[j] > P.EBREAK) && Math.random() < P.BREAK_P * 3);
+          brk = rnd() < (done ? P.SEP_P : P.LOOSE_P) || ((hot || e[j] > P.EBREAK) && rnd() < P.BREAK_P * 3);
         }
         if (brk) unPR(i);
       }
@@ -277,7 +303,7 @@ const Sim = (() => {
       if (s2 > VM2) { const s = VM / Math.sqrt(s2); ux *= s; uy *= s; }
       // thermal jitter scales with energy
       const jit = 0.05 + 0.03 * en;
-      ux += (Math.random() - 0.5) * jit; uy += (Math.random() - 0.5) * jit;
+      ux += (rnd() - 0.5) * jit; uy += (rnd() - 0.5) * jit;
       vx[i] = ux; vy[i] = uy;
       let px = x[i] + ux, py = y[i] + uy;
       if (px < 1) { px = 1; vx[i] = -ux; } else if (px > W - 1) { px = W - 1; vx[i] = -ux; }
@@ -293,8 +319,8 @@ const Sim = (() => {
       if (fade[i] >= 1 || (t[i] === T_S && e[i] < 1.5)) { kill(i); continue; }
       if (split[i]) {
         split[i] = 0;
-        if (e[i] <= P.ESPLIT || t[i] === T_S || (t[i] === T_M && Math.random() > P.M_SPLIT) || count >= P.CAP * 1.15) continue;
-        const a = Math.random() * 6.2832, ca = Math.cos(a), sa = Math.sin(a);
+        if (e[i] <= P.ESPLIT || t[i] === T_S || (t[i] === T_M && rnd() > P.M_SPLIT) || count >= P.CAP * 1.15) continue;
+        const a = rnd() * 6.2832, ca = Math.cos(a), sa = Math.sin(a);
         // fragments: mostly same type, sometimes sheds solvent
         const ft = t[i]; // fragments keep the parent type
         const k = spawn(ft, x[i] + ca * 3, y[i] + sa * 3, e[i] * 0.45);
@@ -305,21 +331,21 @@ const Sim = (() => {
     }
     // ---- trickle of energy: sparks appear near random existing matter ----
     if (count === 0) { reset(W, H); return; }
-    if (Math.random() < P.INJECT) {
+    if (rnd() < P.INJECT) {
       for (let tries = 0; tries < 6; tries++) {
-        const r = (Math.random() * hi) | 0;
+        const r = (rnd() * hi) | 0;
         if (!alive[r]) continue;
-        const a = Math.random() * 6.2832;
+        const a = rnd() * 6.2832;
         spawn(T_S, Math.min(W - 2, Math.max(2, x[r] + Math.cos(a) * 9)), Math.min(H - 2, Math.max(2, y[r] + Math.sin(a) * 9)), P.SPARK_E);
         break;
       }
     }
     // trickle of nutrients (water, linkers, bases, clamps) in the same proportions as the seed
-    if (count < P.CAP && Math.random() < P.INFLOW) {
+    if (count < P.CAP && rnd() < P.INFLOW) {
       for (let tries = 0; tries < 6; tries++) {
-        const r = (Math.random() * hi) | 0;
+        const r = (rnd() * hi) | 0;
         if (!alive[r]) continue;
-        const a = Math.random() * 6.2832, d = 8 + Math.random() * 14;
+        const a = rnd() * 6.2832, d = 8 + rnd() * 14;
         spawn(pick(NUTR), Math.min(W - 2, Math.max(2, x[r] + Math.cos(a) * d)), Math.min(H - 2, Math.max(2, y[r] + Math.sin(a) * d)), 0.8);
         break;
       }
@@ -374,7 +400,7 @@ if (typeof document !== "undefined") (() => {
   let running = true, steps = 2, highlight = false, frame = 0, limit = true, actual = 0;
   let fps = 60, last = performance.now();
   let zoom = 1, ox = 0, oy = 0;       // screen = world * zoom + offset
-  let skipping = false, skipDone = 0, skipTotal = 0, skipTimer = 0;
+  let skipping = false, skipDone = 0, skipTotal = 0;
 
   function fitView() {
     zoom = Math.min(cv.width / WORLD_W, cv.height / WORLD_H) * 0.94;
@@ -402,21 +428,29 @@ if (typeof document !== "undefined") (() => {
     `<div class="lg"><span class="sw" style="height:2px;background:#9fb4ff"></span><span style="color:#7d879e">backbone bond · <span style="color:#ff9de0">pink</span> = base pair</span></div>`;
 
   // ---------- fast-forward (no rendering, chunked so the tab stays responsive) ----------
+  // Pure simulation math in long slices (~45 ms); yield via MessageChannel (no 4 ms timer clamp);
+  // DOM progress text only ~4x/second; stats + one draw only at the end.
+  const SLICE_MS = 45, PROGRESS_MS = 250;
+  let skipGen = 0, lastProg = 0;
+  const mc = typeof MessageChannel !== "undefined" ? new MessageChannel() : null;
+  function yieldSkip() { if (mc) mc.port2.postMessage(skipGen); else setTimeout(() => skipTick(skipGen), 0); }
+  if (mc) mc.port1.onmessage = (ev) => skipTick(ev.data);
   function skipText() { $("skiptxt").textContent = `Skipping ${skipDone.toLocaleString()} / ${skipTotal.toLocaleString()} (${(100 * skipDone / skipTotal).toFixed(0)}%)`; $("skipbar").value = skipDone / skipTotal; }
-  function skipTick() {
-    skipTimer = 0;
-    if (!skipping) return;
+  function skipTick(gen) {
+    if (!skipping || gen !== skipGen) return;
     const t0 = performance.now();
-    while (skipDone < skipTotal && performance.now() - t0 < 25) {
-      for (let k = 0; k < 5 && skipDone < skipTotal; k++) { Sim.step(); skipDone++; }
-    }
-    skipText();
-    if (skipDone >= skipTotal) endSkip("Done: skipped " + skipTotal.toLocaleString() + " steps");
-    else skipTimer = setTimeout(skipTick, 0);
+    do {
+      const n = Math.min(8, skipTotal - skipDone);
+      for (let k = 0; k < n; k++) Sim.step();
+      skipDone += n;
+    } while (skipDone < skipTotal && performance.now() - t0 < SLICE_MS);
+    if (skipDone >= skipTotal) { endSkip("Done: skipped " + skipTotal.toLocaleString() + " steps"); return; }
+    if (t0 - lastProg >= PROGRESS_MS) { lastProg = t0; skipText(); setTimeout(() => skipTick(gen), 0); return; } // ~4x/s: update DOM and let timers/input run
+    yieldSkip();
   }
   function endSkip(msg) {
-    skipping = false; if (skipTimer) { clearTimeout(skipTimer); skipTimer = 0; }
-    $("skiptxt").textContent = msg; $("skipbar").value = 1;
+    skipping = false; skipGen++;
+    $("skiptxt").textContent = msg; $("skipbar").value = skipDone / skipTotal;
     $("skip").disabled = false;
     updateStats(); draw();               // draw only the final state
   }
@@ -425,9 +459,9 @@ if (typeof document !== "undefined") (() => {
     if (skipping) return;
     const n = Math.max(1, Math.min(10000000, Math.floor(+$("skipn").value) || 0));
     if (!n) return;
-    skipping = true; skipDone = 0; skipTotal = n; $("skip").disabled = true;
+    skipping = true; skipDone = 0; skipTotal = n; skipGen++; lastProg = performance.now(); $("skip").disabled = true;
     $("skipbox").style.display = ""; skipText();
-    skipTimer = setTimeout(skipTick, 0);
+    yieldSkip();
   };
   $("cancel").onclick = cancelSkip;
 
