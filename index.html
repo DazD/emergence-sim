@@ -1,0 +1,450 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Minimal Emergence: Toy Artificial Chemistry</title>
+<style>
+  html,body{margin:0;height:100%;background:#07080c;overflow:hidden;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;color:#d6dbe6}
+  canvas{display:block;position:fixed;inset:0}
+  #panel{position:fixed;top:12px;left:12px;background:rgba(14,17,26,.82);border:1px solid #2a3044;border-radius:10px;padding:10px 12px;font-size:12.5px;line-height:1.45;min-width:230px;backdrop-filter:blur(4px);user-select:none}
+  #panel h1{font-size:13px;margin:0 0 6px;font-weight:600;letter-spacing:.3px;color:#fff}
+  .row{display:flex;align-items:center;gap:8px;margin:5px 0}
+  button{background:#1e2436;color:#e8ecf5;border:1px solid #3a4360;border-radius:6px;padding:4px 10px;font-size:12px;cursor:pointer}
+  button:hover{background:#2a3250}
+  button.on{background:#3b4f8f;border-color:#6d84d6}
+  input[type=range]{flex:1}
+  #stats{font-variant-numeric:tabular-nums;white-space:pre;margin-top:6px;color:#b9c2d6}
+  #legend{margin-top:8px;border-top:1px solid #2a3044;padding-top:6px}
+  .lg{display:flex;align-items:center;gap:7px;margin:2px 0}
+  .sw{width:12px;height:12px;display:inline-block}
+  .hint{color:#7d879e;font-size:11px;margin-top:6px;max-width:240px}
+  #toggle{position:fixed;top:12px;right:12px}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="panel">
+  <h1>Minimal emergence sim</h1>
+  <div class="row">
+    <button id="play">Pause</button>
+    <button id="hl">Highlight polymers</button>
+    <button id="reset">Reset</button>
+  </div>
+  <div class="row"><span>Speed</span><input id="speed" type="range" min="1" max="8" value="2"><span id="speedv">2</span>×</div>
+  <div id="stats">…</div>
+  <div id="legend"></div>
+  <div class="hint">Local rules only: attraction/repulsion, energy flow, collision splitting, Clamp-catalysed bonding, base-pair templating. No fitness function, no reproduce().</div>
+</div>
+<button id="toggle">Hide panel</button>
+<script>
+"use strict";
+// ======================= SIMULATION CORE (no DOM) =======================
+const Sim = (() => {
+  const MAXN = 7000;
+  const T_L = 0, T_A = 1, T_B = 2, T_S = 3, T_C = 4, T_M = 5, NT = 6;
+  const NAMES = ["Linker", "Base A", "Base B", "Spark", "Clamp", "Medium"];
+  const P = {
+    R: 18, RMIN: 7, REACT: 10, DAMP: 0.84, FA: 0.04, FR: 1.6, VMAX: 3,
+    DIFF: 0.03, DIFF_DRY: 0.006, DECAY: 0.996, GAIN: 0.0012, N0: 5, NCROWD: 14, EMAX: 10,
+    ESPLIT: 2.6, SPARK_E: 6, INJECT: 1.0, CAP: 4200,
+    BIND_P: 0.08, BIND_COST: 0.2, BIND_MIN: 0.4, EBREAK: 6, BREAK_P: 0.02,
+    PAIR_P: 0.2, MUT: 0.03, SEP_P: 0.006, LOOSE_P: 0.0008,
+    L_BB: 7, L_SD: 6, L_PR: 8, K_BB: 0.25, K_SD: 0.25, K_PR: 0.12, STRETCH: 2.6
+  };
+  // type-pair interaction matrix (positive = attract at mid range)
+  const MAT = new Float32Array([
+    //  L     A     B     S     C     M
+      0.6,  0.35, 0.35, 0.2,  0.45, 0.1,   // L
+      0.35,-0.15, 0.45, 0.2,  0.3,  0.1,   // A
+      0.35, 0.45,-0.15, 0.2,  0.3,  0.1,   // B
+      0.6,  0.6,  0.6, -0.3,  0.6,  0.4,   // S
+      0.45, 0.3,  0.3,  0.2, -0.4,  0.1,   // C
+      0.1,  0.1,  0.1,  0.2,  0.1,  0.15   // M
+  ]);
+  const x = new Float32Array(MAXN), y = new Float32Array(MAXN);
+  const vx = new Float32Array(MAXN), vy = new Float32Array(MAXN);
+  const e = new Float32Array(MAXN), fade = new Float32Array(MAXN);
+  const t = new Uint8Array(MAXN), alive = new Uint8Array(MAXN);
+  const nb = new Uint16Array(MAXN);
+  let clP = new Uint16Array(MAXN), clN = new Uint16Array(MAXN);
+  const split = new Uint8Array(MAXN);
+  const bA = new Int32Array(MAXN), bB = new Int32Array(MAXN); // backbone (linker-linker)
+  const sd = new Int32Array(MAXN);  // side bond linker<->base
+  const pr = new Int32Array(MAXN);  // base pair bond (weak)
+  const cellOf = new Int32Array(MAXN), items = new Int32Array(MAXN);
+  const freeStack = new Int32Array(MAXN);
+  const visited = new Uint8Array(MAXN), inChain = new Uint8Array(MAXN);
+  let fadingCount = 0, freeTop = 0, hi = 0, count = 0, eCut = 0, stepNo = 0;
+  let W = 800, H = 600, gw = 1, gh = 1, ncell = 1;
+  let cellStart = new Int32Array(2), cellFill = new Int32Array(1);
+  const stats = { count: 0, perType: new Int32Array(NT), polymers: 0, longest: 0, copies: 0, mutations: 0, bonds: 0, step: 0 };
+
+  function resize(w, h) {
+    W = w; H = h;
+    gw = Math.max(1, Math.ceil(W / P.R)); gh = Math.max(1, Math.ceil(H / P.R)); ncell = gw * gh;
+    cellStart = new Int32Array(ncell + 1); cellFill = new Int32Array(ncell);
+    for (let i = 0; i < hi; i++) if (alive[i]) {
+      if (x[i] > W - 1) x[i] = W - 1; if (y[i] > H - 1) y[i] = H - 1;
+    }
+  }
+  function alloc() {
+    if (freeTop === 0) return -1;
+    const k = freeStack[--freeTop];
+    alive[k] = 1; count++; if (k >= hi) hi = k + 1;
+    vx[k] = vy[k] = 0; e[k] = 1; fade[k] = 0; nb[k] = 0; clP[k] = 0; clN[k] = 0; split[k] = 0;
+    bA[k] = bB[k] = sd[k] = pr[k] = -1; inChain[k] = 0;
+    return k;
+  }
+  function unBB(i, j) { if (bA[i] === j) bA[i] = -1; else if (bB[i] === j) bB[i] = -1; if (bA[j] === i) bA[j] = -1; else if (bB[j] === i) bB[j] = -1; }
+  function unSD(i) { const j = sd[i]; if (j >= 0) { sd[j] = -1; sd[i] = -1; } }
+  function unPR(i) { const j = pr[i]; if (j >= 0) { pr[j] = -1; pr[i] = -1; } }
+  function kill(i) {
+    if (bA[i] >= 0) unBB(i, bA[i]); if (bB[i] >= 0) unBB(i, bB[i]);
+    unSD(i); unPR(i);
+    alive[i] = 0; count--; freeStack[freeTop++] = i;
+  }
+  function spawn(type, px, py, en) {
+    const k = alloc(); if (k < 0) return -1;
+    t[k] = type; x[k] = px; y[k] = py; e[k] = en; return k;
+  }
+  function reset(w, h) {
+    hi = 0; count = 0; freeTop = 0; eCut = 0; stepNo = 0; stats.copies = 0; stats.mutations = 0;
+    for (let i = MAXN - 1; i >= 0; i--) { alive[i] = 0; freeStack[freeTop++] = i; }
+    resize(w, h);
+    const cx = W / 2, cy = H / 2, R0 = Math.min(110, Math.min(W, H) * 0.2);
+    const N = 450;
+    for (let n = 0; n < N; n++) {
+      const r = Math.random();
+      const type = r < 0.24 ? T_L : r < 0.36 ? T_A : r < 0.48 ? T_B : r < 0.54 ? T_S : r < 0.63 ? T_C : T_M;
+      const a = Math.random() * 6.2832, rr = R0 * Math.sqrt(Math.random());
+      spawn(type, cx + Math.cos(a) * rr, cy + Math.sin(a) * rr, type === T_S ? P.SPARK_E : 0.8 + Math.random());
+    }
+  }
+  const isBase = (tt) => tt === T_A || tt === T_B;
+
+  function buildGrid() {
+    cellStart.fill(0);
+    for (let i = 0; i < hi; i++) {
+      if (!alive[i]) continue;
+      let cx = (x[i] / P.R) | 0, cy = (y[i] / P.R) | 0;
+      if (cx < 0) cx = 0; else if (cx >= gw) cx = gw - 1;
+      if (cy < 0) cy = 0; else if (cy >= gh) cy = gh - 1;
+      const c = cy * gw + cx; cellOf[i] = c; cellStart[c + 1]++;
+    }
+    for (let c = 0; c < ncell; c++) { cellStart[c + 1] += cellStart[c]; cellFill[c] = cellStart[c]; }
+    for (let i = 0; i < hi; i++) if (alive[i]) items[cellFill[cellOf[i]]++] = i;
+  }
+
+  function react(i, j, ti, tj) {
+    const cat = clP[i] > 0 || clP[j] > 0;
+    if (ti === T_L && tj === T_L) {
+      if (cat && (bA[i] < 0 || bB[i] < 0) && (bA[j] < 0 || bB[j] < 0) && bA[i] !== j && bB[i] !== j &&
+          e[i] + e[j] > P.BIND_MIN && Math.random() < P.BIND_P) {
+        if (bA[i] < 0) bA[i] = j; else bB[i] = j;
+        if (bA[j] < 0) bA[j] = i; else bB[j] = i;
+        e[i] -= P.BIND_COST * 0.5; e[j] -= P.BIND_COST * 0.5;
+        // completing a copy strand: both linkers carry bases paired to a template
+        if (sd[i] >= 0 && sd[j] >= 0 && pr[sd[i]] >= 0 && pr[sd[j]] >= 0) stats.copies++;
+      }
+    } else if (ti === T_L && isBase(tj)) {
+      if (cat && sd[i] < 0 && sd[j] < 0 && e[i] + e[j] > P.BIND_MIN && Math.random() < P.BIND_P) {
+        sd[i] = j; sd[j] = i; e[i] -= P.BIND_COST * 0.5; e[j] -= P.BIND_COST * 0.5;
+      }
+    } else if (tj === T_L && isBase(ti)) {
+      if (cat && sd[i] < 0 && sd[j] < 0 && e[i] + e[j] > P.BIND_MIN && Math.random() < P.BIND_P) {
+        sd[i] = j; sd[j] = i; e[i] -= P.BIND_COST * 0.5; e[j] -= P.BIND_COST * 0.5;
+      }
+    } else if (isBase(ti) && isBase(tj)) {
+      // templating: a base on a chain pairs with a free/unpaired base, complement preferred
+      if (pr[i] < 0 && pr[j] < 0 && (sd[i] >= 0 || sd[j] >= 0) && !(sd[i] >= 0 && sd[j] >= 0)) {
+        const comp = ti !== tj;
+        const p = comp ? P.PAIR_P : P.PAIR_P * P.MUT;
+        if (Math.random() < p) { pr[i] = j; pr[j] = i; if (!comp) stats.mutations++; }
+      }
+    }
+  }
+
+  function spring(i, j, L0, K) {
+    let dx = x[j] - x[i], dy = y[j] - y[i];
+    const d = Math.sqrt(dx * dx + dy * dy) + 1e-6;
+    if (d > L0 * P.STRETCH) return true;
+    const f = K * (d - L0) / d;
+    dx *= f; dy *= f;
+    vx[i] += dx; vy[i] += dy; vx[j] -= dx; vy[j] -= dy;
+    return false;
+  }
+
+  function step() {
+    stepNo++;
+    buildGrid();
+    const R2 = P.R * P.R, RMIN = P.RMIN, SPL = (RMIN * 0.6) * (RMIN * 0.6), REACT2 = P.REACT * P.REACT;
+    const span = P.R - RMIN;
+    for (let i = 0; i < hi; i++) { nb[i] = 0; }
+    clN.fill(0);
+    // ---- pair loop over spatial hash ----
+    for (let i = 0; i < hi; i++) {
+      if (!alive[i]) continue;
+      const c = cellOf[i], cx = c % gw, cy = (c / gw) | 0;
+      for (let oy = -1; oy <= 1; oy++) {
+        const yy = cy + oy; if (yy < 0 || yy >= gh) continue;
+        for (let ox = -1; ox <= 1; ox++) {
+          const xx = cx + ox; if (xx < 0 || xx >= gw) continue;
+          const cc = yy * gw + xx, end = cellStart[cc + 1];
+          for (let k = cellStart[cc]; k < end; k++) {
+            const j = items[k];
+            if (j <= i || !alive[j]) continue;
+            const dx = x[j] - x[i], dy = y[j] - y[i], d2 = dx * dx + dy * dy;
+            if (d2 >= R2) continue;
+            const d = Math.sqrt(d2) + 1e-6;
+            const ti = t[i], tj = t[j];
+            nb[i]++; nb[j]++;
+            if (tj === T_C) clN[i]++; if (ti === T_C) clN[j]++;
+            // forces: short-range repulsion, mid-range matrix attraction
+            let f;
+            if (d < RMIN) f = P.FR * (d / RMIN - 1);
+            else f = P.FA * MAT[ti * NT + tj] * (1 - Math.abs(2 * d - P.R - RMIN) / span);
+            const fx = f * dx / d, fy = f * dy / d;
+            vx[i] += fx; vy[i] += fy; vx[j] -= fx; vy[j] -= fy;
+            // energy diffusion (mostly through solvent)
+            const w = (ti === T_M || tj === T_M) ? P.DIFF : P.DIFF_DRY;
+            const flow = w * (e[j] - e[i]); e[i] += flow; e[j] -= flow;
+            if (d < RMIN) {
+              // spark releases its energy on contact and becomes spent solvent
+              if (ti === T_S && tj !== T_S) { if (fade[i] < 1) { e[j] += e[i] * 0.95; e[i] = 0; fade[i] = 1; } }
+              else if (tj === T_S && ti !== T_S) { if (fade[j] < 1) { e[i] += e[j] * 0.95; e[j] = 0; fade[j] = 1; } }
+              if (d2 < SPL) { if (e[i] > P.ESPLIT) split[i] = 1; if (e[j] > P.ESPLIT) split[j] = 1; }
+            }
+            if (d2 < REACT2) react(i, j, t[i], t[j]);
+          }
+        }
+      }
+    }
+    // ---- bonds: springs, breaking ----
+    let nbonds = 0;
+    for (let i = 0; i < hi; i++) {
+      if (!alive[i]) continue;
+      const hot = e[i] > P.EBREAK;
+      let j = bA[i];
+      if (j > i) { nbonds++; if (spring(i, j, P.L_BB, P.K_BB) || ((hot || e[j] > P.EBREAK) && Math.random() < P.BREAK_P)) unBB(i, j); }
+      j = bB[i];
+      if (j > i) { nbonds++; if (spring(i, j, P.L_BB, P.K_BB) || ((hot || e[j] > P.EBREAK) && Math.random() < P.BREAK_P)) unBB(i, j); }
+      j = sd[i];
+      if (j > i) { nbonds++; if (spring(i, j, P.L_SD, P.K_SD) || ((hot || e[j] > P.EBREAK) && Math.random() < P.BREAK_P)) unSD(i); }
+      j = pr[i];
+      if (j > i) {
+        nbonds++;
+        let brk = spring(i, j, P.L_PR, P.K_PR);
+        if (!brk) {
+          // copy strand separates once its own backbone has formed
+          const li = sd[i], lj = sd[j];
+          const done = li >= 0 && lj >= 0 && (bA[li] >= 0 || bB[li] >= 0) && (bA[lj] >= 0 || bB[lj] >= 0);
+          brk = Math.random() < (done ? P.SEP_P : P.LOOSE_P) || ((hot || e[j] > P.EBREAK) && Math.random() < P.BREAK_P * 3);
+        }
+        if (brk) unPR(i);
+      }
+    }
+    stats.bonds = nbonds;
+    // ---- soft population cap (adaptive energy cutoff) ----
+    const excess = count - fadingCount - P.CAP;
+    if (excess > 0) eCut += 0.002 + 0.00002 * excess; else eCut = Math.max(0, eCut - 0.01);
+    fadingCount = 0;
+    // ---- integrate, energy gain/decay ----
+    const VM = P.VMAX, VM2 = VM * VM;
+    for (let i = 0; i < hi; i++) {
+      if (!alive[i]) continue;
+      const n = nb[i];
+      let en = e[i] * P.DECAY + P.GAIN * (n < P.NCROWD ? n - P.N0 : (P.NCROWD - P.N0) - 2 * (n - P.NCROWD));
+      if (en < 0) en = 0; else if (en > P.EMAX) en = P.EMAX;
+      e[i] = en;
+      let ux = vx[i] * P.DAMP, uy = vy[i] * P.DAMP;
+      const s2 = ux * ux + uy * uy;
+      if (s2 > VM2) { const s = VM / Math.sqrt(s2); ux *= s; uy *= s; }
+      // thermal jitter scales with energy
+      const jit = 0.05 + 0.03 * en;
+      ux += (Math.random() - 0.5) * jit; uy += (Math.random() - 0.5) * jit;
+      vx[i] = ux; vy[i] = uy;
+      let px = x[i] + ux, py = y[i] + uy;
+      if (px < 1) { px = 1; vx[i] = -ux; } else if (px > W - 1) { px = W - 1; vx[i] = -ux; }
+      if (py < 1) { py = 1; vy[i] = -uy; } else if (py > H - 1) { py = H - 1; vy[i] = -uy; }
+      x[i] = px; y[i] = py;
+      if (en < eCut) { fade[i] += 0.05; fadingCount++; } else if (fade[i] > 0) fade[i] = Math.max(0, fade[i] - 0.05);
+    }
+    const tmp = clP; clP = clN; clN = tmp;
+    // ---- collision-driven splitting & fading ----
+    const lim = hi;
+    for (let i = 0; i < lim; i++) {
+      if (!alive[i]) continue;
+      if (fade[i] >= 1 || (t[i] === T_S && e[i] < 1.5)) { kill(i); continue; }
+      if (split[i]) {
+        split[i] = 0;
+        if (e[i] <= P.ESPLIT || t[i] === T_S || (t[i] === T_M && Math.random() < 0.7) || count >= P.CAP * 1.15) continue;
+        const a = Math.random() * 6.2832, ca = Math.cos(a), sa = Math.sin(a);
+        // fragments: mostly same type, sometimes sheds solvent
+        const ft = Math.random() < 0.85 ? t[i] : T_M;
+        const k = spawn(ft, x[i] + ca * 3, y[i] + sa * 3, e[i] * 0.45);
+        if (k < 0) continue;
+        e[i] *= 0.45; // ~10% lost as heat
+        vx[k] = vx[i] + ca * 1.2; vy[k] = vy[i] + sa * 1.2; vx[i] -= ca * 1.2; vy[i] -= sa * 1.2;
+      }
+    }
+    // ---- trickle of energy: sparks appear near random existing matter ----
+    if (count === 0) { reset(W, H); return; }
+    if (Math.random() < P.INJECT) {
+      for (let tries = 0; tries < 6; tries++) {
+        const r = (Math.random() * hi) | 0;
+        if (!alive[r]) continue;
+        const a = Math.random() * 6.2832;
+        spawn(T_S, Math.min(W - 2, Math.max(2, x[r] + Math.cos(a) * 9)), Math.min(H - 2, Math.max(2, y[r] + Math.sin(a) * 9)), P.SPARK_E);
+        break;
+      }
+    }
+    while (hi > 0 && !alive[hi - 1]) hi--;
+  }
+
+  function computeStats() {
+    stats.count = count; stats.step = stepNo;
+    stats.perType.fill(0);
+    for (let i = 0; i < hi; i++) { visited[i] = 0; inChain[i] = 0; if (alive[i]) stats.perType[t[i]]++; }
+    let polys = 0, longest = 0;
+    for (let pass = 0; pass < 2; pass++) {
+      for (let s = 0; s < hi; s++) {
+        if (!alive[s] || t[s] !== T_L || visited[s]) continue;
+        const deg = (bA[s] >= 0 ? 1 : 0) + (bB[s] >= 0 ? 1 : 0);
+        if (pass === 0 && deg === 2) continue; // start chains at ends; rings in pass 1
+        let len = 0, prev = -1, cur = s;
+        while (cur >= 0 && !visited[cur]) {
+          visited[cur] = 1; len++;
+          const n = (bA[cur] >= 0 && bA[cur] !== prev) ? bA[cur] : (bB[cur] !== prev ? bB[cur] : -1);
+          prev = cur; cur = n;
+        }
+        if (len >= 3) {
+          polys++; if (len > longest) longest = len;
+          prev = -1; cur = s;
+          while (cur >= 0 && !inChain[cur]) {
+            inChain[cur] = 1; if (sd[cur] >= 0) inChain[sd[cur]] = 1;
+            const n = (bA[cur] >= 0 && bA[cur] !== prev) ? bA[cur] : (bB[cur] !== prev ? bB[cur] : -1);
+            prev = cur; cur = n;
+          }
+        }
+      }
+    }
+    stats.polymers = polys; stats.longest = longest;
+    return stats;
+  }
+
+  return { MAXN, NT, NAMES, P, x, y, e, t, alive, fade, bA, bB, sd, pr, inChain,
+    get hi() { return hi; }, get count() { return count; },
+    reset, resize, step, computeStats, stats, T_L, T_A, T_B, T_S, T_C, T_M };
+})();
+if (typeof globalThis !== "undefined") globalThis.Sim = Sim;
+
+// ======================= RENDERING + UI =======================
+if (typeof document !== "undefined") (() => {
+  const cv = document.getElementById("c"), ctx = cv.getContext("2d", { alpha: false });
+  const COLORS = ["#e9edf5", "#ff4d6d", "#38c8ff", "#ffd23f", "#6dff6d", "#4a6fa8"];
+  const SIZE = [3.0, 3.4, 3.4, 2.6, 3.6, 1.3];
+  const SHAPE = ["circle", "triUp", "triDown", "diamond", "square", "dot"];
+  let running = true, speed = 2, highlight = false, frame = 0;
+  let fps = 60, last = performance.now();
+
+  function fit() { cv.width = innerWidth; cv.height = innerHeight; Sim.resize(cv.width, cv.height); }
+  cv.width = innerWidth; cv.height = innerHeight;
+  Sim.reset(cv.width, cv.height);
+  addEventListener("resize", fit);
+
+  const $ = (id) => document.getElementById(id);
+  $("play").onclick = () => { running = !running; $("play").textContent = running ? "Pause" : "Play"; };
+  $("hl").onclick = () => { highlight = !highlight; $("hl").classList.toggle("on", highlight); };
+  $("reset").onclick = () => Sim.reset(cv.width, cv.height);
+  $("speed").oninput = (ev) => { speed = +ev.target.value; $("speedv").textContent = speed; };
+  $("toggle").onclick = () => { const p = $("panel"); const h = p.style.display === "none"; p.style.display = h ? "" : "none"; $("toggle").textContent = h ? "Hide panel" : "Show panel"; };
+  const DESC = ["chain-former · carbon", "letter A · RNA base", "letter B · RNA base", "energy carrier · ATP", "catalyst · enzyme", "solvent · water"];
+  $("legend").innerHTML = Sim.NAMES.map((n, i) =>
+    `<div class="lg"><span class="sw" style="background:${COLORS[i]};${i === 0 ? "border-radius:50%" : i === 3 ? "transform:rotate(45deg) scale(.75)" : i === 5 ? "border-radius:50%;opacity:.6;transform:scale(.5)" : (i === 1 || i === 2) ? "clip-path:polygon(50% " + (i === 1 ? "0,100% 100%,0 100%" : "100%,100% 0,0 0") + ")" : ""}"></span><b style="color:${COLORS[i]}">${n}</b><span style="color:#7d879e">${DESC[i]}</span></div>`).join("") +
+    `<div class="lg"><span class="sw" style="height:2px;background:#9fb4ff"></span><span style="color:#7d879e">backbone bond · <span style="color:#ff9de0">pink</span> = base pair</span></div>`;
+
+  const { x, y, t, alive, fade, bA, bB, sd, pr, inChain } = Sim;
+
+  function addShape(i, s) {
+    const px = x[i], py = y[i];
+    switch (SHAPE[t[i]]) {
+      case "circle": ctx.moveTo(px + s, py); ctx.arc(px, py, s, 0, 6.2832); break;
+      case "triUp": ctx.moveTo(px, py - s * 1.2); ctx.lineTo(px + s, py + s * 0.8); ctx.lineTo(px - s, py + s * 0.8); ctx.closePath(); break;
+      case "triDown": ctx.moveTo(px, py + s * 1.2); ctx.lineTo(px + s, py - s * 0.8); ctx.lineTo(px - s, py - s * 0.8); ctx.closePath(); break;
+      case "diamond": ctx.moveTo(px, py - s * 1.3); ctx.lineTo(px + s, py); ctx.lineTo(px, py + s * 1.3); ctx.lineTo(px - s, py); ctx.closePath(); break;
+      case "square": ctx.rect(px - s, py - s, s * 2, s * 2); break;
+      default: ctx.rect(px - s, py - s, s * 2, s * 2);
+    }
+  }
+
+  function draw() {
+    ctx.fillStyle = "#07080c"; ctx.fillRect(0, 0, cv.width, cv.height);
+    const hi = Sim.hi;
+    // bonds
+    ctx.lineWidth = highlight ? 2.2 : 1;
+    ctx.strokeStyle = highlight ? "#ffffff" : "rgba(159,180,255,0.55)";
+    ctx.beginPath();
+    for (let i = 0; i < hi; i++) {
+      if (!alive[i]) continue;
+      let j = bA[i]; if (j > i) { ctx.moveTo(x[i], y[i]); ctx.lineTo(x[j], y[j]); }
+      j = bB[i]; if (j > i) { ctx.moveTo(x[i], y[i]); ctx.lineTo(x[j], y[j]); }
+    }
+    ctx.stroke();
+    ctx.lineWidth = highlight ? 1.5 : 1;
+    ctx.strokeStyle = highlight ? "rgba(255,255,255,0.8)" : "rgba(200,200,220,0.4)";
+    ctx.beginPath();
+    for (let i = 0; i < hi; i++) { const j = sd[i]; if (alive[i] && j > i) { ctx.moveTo(x[i], y[i]); ctx.lineTo(x[j], y[j]); } }
+    ctx.stroke();
+    ctx.strokeStyle = highlight ? "rgba(255,157,224,0.95)" : "rgba(255,157,224,0.55)";
+    ctx.beginPath();
+    for (let i = 0; i < hi; i++) { const j = pr[i]; if (alive[i] && j > i) { ctx.moveTo(x[i], y[i]); ctx.lineTo(x[j], y[j]); } }
+    ctx.stroke();
+    // polymer halos
+    if (highlight) {
+      ctx.fillStyle = "rgba(120,170,255,0.28)";
+      ctx.beginPath();
+      for (let i = 0; i < hi; i++) if (alive[i] && inChain[i]) { ctx.moveTo(x[i] + 7, y[i]); ctx.arc(x[i], y[i], 7, 0, 6.2832); }
+      ctx.fill();
+    }
+    // particles, batched per type
+    for (let ty = 0; ty < Sim.NT; ty++) {
+      ctx.fillStyle = COLORS[ty];
+      ctx.globalAlpha = ty === 5 ? 0.45 : 1;
+      ctx.beginPath();
+      const base = SIZE[ty];
+      for (let i = 0; i < hi; i++) {
+        if (!alive[i] || t[i] !== ty) continue;
+        let s = base * (1 - fade[i] * 0.8);
+        if (highlight && inChain[i]) s *= 1.6;
+        addShape(i, s);
+      }
+      ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+  }
+
+  const statsEl = $("stats");
+  function loop(now) {
+    const dt = now - last; last = now;
+    fps = fps * 0.92 + (1000 / Math.max(1, dt)) * 0.08;
+    if (running) for (let s = 0; s < speed; s++) Sim.step();
+    if (frame % 10 === 0) {
+      const st = Sim.computeStats(), pt = st.perType;
+      statsEl.textContent =
+        `FPS ${fps.toFixed(0).padStart(3)}   step ${st.step}\n` +
+        `Particles ${st.count}\n` +
+        ` Linker ${pt[0]}  A ${pt[1]}  B ${pt[2]}\n` +
+        ` Spark ${pt[3]}  Clamp ${pt[4]}  Medium ${pt[5]}\n` +
+        `Polymers (≥3) ${st.polymers}   longest ${st.longest}\n` +
+        `Bonds ${st.bonds}  copies ${st.copies}  mutations ${st.mutations}`;
+    }
+    draw();
+    frame++;
+    requestAnimationFrame(loop);
+  }
+  requestAnimationFrame(loop);
+})();
+</script>
+</body>
+</html>
